@@ -27,11 +27,12 @@ Then add the dependency:
 
 ```kotlin
 dependencies {
-    implementation("com.github.mzgs:Android-Purchase-Helper:1.0.0")
+    implementation("com.github.mzgs:Android-Purchase-Helper:1.0.2")
 }
 ```
 
-Replace `1.0.0` with your GitHub release tag.
+Version `1.0.2` includes Google Play Billing 9.1.0 and the purchase-flow fixes
+described below.
 
 ## Usage
 
