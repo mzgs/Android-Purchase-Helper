@@ -250,4 +250,102 @@ class PurchaseHelperTest {
         ack.value.onAcknowledgePurchaseResponse(ok)
         assertEquals(BillingClient.BillingResponseCode.OK, code)
     }
+
+    @Test fun suspendedSubscriptionsNeverGrantActiveAccess() {
+        val purchase = mock<Purchase>()
+        `when`(purchase.purchaseState).thenReturn(Purchase.PurchaseState.PURCHASED)
+        `when`(purchase.products).thenReturn(listOf("premium"))
+        `when`(purchase.isSuspended).thenReturn(true)
+        var response: PurchaseHelper.HasPurchasedProductResult? = null
+        helper.hasPurchasedSubscription("premium", includeSuspendedSubscriptions = true) { response = it }
+        val query = ArgumentCaptor.forClass(PurchasesResponseListener::class.java)
+        verify(client).queryPurchasesAsync(any(), query.capture())
+        query.value.onQueryPurchasesResponse(ok, listOf(purchase))
+        assertFalse(response!!.hasPurchased)
+        assertTrue(response!!.purchases.isEmpty())
+        helper.onPurchasesUpdated(ok, mutableListOf(purchase))
+        verify(listener, never()).onPurchaseCompleted(purchase)
+        assertEquals(BillingClient.BillingResponseCode.ERROR,
+            mockingDetails(listener).invocations.single { it.method.name == "onPurchaseError" }
+                .let { (it.arguments[0] as BillingResult).responseCode })
+    }
+
+    @Test fun emptySuccessfulPurchaseUpdatesReportAnError() {
+        var error: BillingResult? = null
+        var updated: BillingResult? = null
+        val helper = PurchaseHelper(object : PurchaseHelper.Listener {
+            override fun onPurchaseError(result: BillingResult) { error = result }
+            override fun onPurchasesUpdated(result: BillingResult, purchases: List<Purchase>) { updated = result }
+            override fun onPurchaseCompleted(purchase: Purchase) { fail("Empty results cannot complete a purchase") }
+        }) { client }
+        helper.onPurchasesUpdated(ok, null)
+        assertEquals(BillingClient.BillingResponseCode.ERROR, error!!.responseCode)
+        assertSame(error, updated)
+    }
+
+    @Test fun destroyedOrFinishingActivitiesCannotLaunchPurchases() {
+        val product = subscription("weekly")
+        `when`(activity.isDestroyed).thenReturn(true)
+        assertEquals(BillingClient.BillingResponseCode.DEVELOPER_ERROR, helper.buyProduct(activity, product).responseCode)
+        `when`(activity.isDestroyed).thenReturn(false)
+        `when`(activity.isFinishing).thenReturn(true)
+        assertEquals(BillingClient.BillingResponseCode.DEVELOPER_ERROR, helper.buyProduct(activity, product).responseCode)
+        verify(client, never()).launchBillingFlow(any(), any())
+    }
+
+    @Test fun pendingPurchasesCannotBeConsumed() {
+        val purchase = mock<Purchase>()
+        `when`(purchase.purchaseState).thenReturn(Purchase.PurchaseState.PENDING)
+        `when`(purchase.purchaseToken).thenReturn("pending-token")
+        var response: BillingResult? = null
+        helper.consumePurchase(purchase) { result, token ->
+            response = result
+            assertEquals("pending-token", token)
+        }
+        assertEquals(BillingClient.BillingResponseCode.DEVELOPER_ERROR, response!!.responseCode)
+        verify(client, never()).consumeAsync(any(), any())
+    }
+
+    @Test fun closingFromTheGeneralListenerStopsCompletionCallbacks() {
+        val purchase = mock<Purchase>()
+        `when`(purchase.purchaseState).thenReturn(Purchase.PurchaseState.PURCHASED)
+        val result = ok
+        doAnswer { helper.endConnection(); null }.`when`(listener).onPurchasesUpdated(result, listOf(purchase))
+        helper.onPurchasesUpdated(result, mutableListOf(purchase))
+        verify(listener, never()).onPurchaseCompleted(purchase)
+    }
+
+    @Test fun closingRejectsStaleQueriesButPreservesActualPaymentResults() {
+        var products: PurchaseHelper.ProductQueryResult? = null
+        var purchases: PurchaseHelper.PurchasesQueryResult? = null
+        var acknowledged: BillingResult? = null
+        var consumed: BillingResult? = null
+        helper.getSubscriptionProducts(listOf("premium")) { products = it }
+        helper.queryPurchases(BillingClient.ProductType.SUBS) { purchases = it }
+        val purchase = mock<Purchase>()
+        `when`(purchase.purchaseState).thenReturn(Purchase.PurchaseState.PURCHASED)
+        `when`(purchase.purchaseToken).thenReturn("purchase-token")
+        helper.acknowledgePurchase(purchase) { acknowledged = it }
+        helper.consumePurchase(purchase) { result, _ -> consumed = result }
+        val productQuery = ArgumentCaptor.forClass(ProductDetailsResponseListener::class.java)
+        val purchaseQuery = ArgumentCaptor.forClass(PurchasesResponseListener::class.java)
+        val acknowledge = ArgumentCaptor.forClass(AcknowledgePurchaseResponseListener::class.java)
+        val consume = ArgumentCaptor.forClass(ConsumeResponseListener::class.java)
+        verify(client).queryProductDetailsAsync(any(), productQuery.capture())
+        verify(client).queryPurchasesAsync(any(), purchaseQuery.capture())
+        verify(client).acknowledgePurchase(any(), acknowledge.capture())
+        verify(client).consumeAsync(any(), consume.capture())
+        helper.endConnection()
+        productQuery.value.onProductDetailsResponse(ok, QueryProductDetailsResult.create(listOf(subscription("weekly")), emptyList()))
+        purchaseQuery.value.onQueryPurchasesResponse(ok, listOf(purchase))
+        acknowledge.value.onAcknowledgePurchaseResponse(ok)
+        consume.value.onConsumeResponse(ok, "purchase-token")
+        assertTrue(products!!.products.isEmpty())
+        assertTrue(purchases!!.purchases.isEmpty())
+        for (result in listOf(products!!.billingResult, purchases!!.billingResult)) {
+            assertEquals(BillingClient.BillingResponseCode.SERVICE_DISCONNECTED, result.responseCode)
+        }
+        assertEquals(BillingClient.BillingResponseCode.OK, acknowledged!!.responseCode)
+        assertEquals(BillingClient.BillingResponseCode.OK, consumed!!.responseCode)
+    }
 }

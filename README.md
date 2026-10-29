@@ -2,6 +2,9 @@
 
 Small Kotlin helper around Google Play Billing.
 
+The current source uses Google Play Billing **9.1.0**. See
+[BILLING_REVIEW.md](BILLING_REVIEW.md) for the crash fix, reviewed bugs, and validation.
+
 ## Install from JitPack
 
 [![](https://jitpack.io/v/mzgs/Android-Purchase-Helper.svg)](https://jitpack.io/#mzgs/Android-Purchase-Helper)
@@ -174,7 +177,30 @@ pending payments, purchases made elsewhere, and missed purchase callbacks.
 Call `PurchaseHelper.clear()` when finished with the singleton. Closing always
 releases the BillingClient, including while it is connecting, and completes waiting
 connection requests with `SERVICE_DISCONNECTED`. A closed helper cannot be reused;
-call `init()` to create a new one. Late events from the old client are ignored.
+call `init()` to create a new one. Late purchase and connection events are ignored;
+in-flight queries return `SERVICE_DISCONNECTED` instead of stale successful data.
+Already-submitted acknowledgement and consumption callbacks retain their actual
+SDK results, so completed payment operations are not misreported as failures.
+
+Suspended subscriptions never count as active purchases, even when
+`includeSuspendedSubscriptions = true` requests them from Google Play. Use
+`queryPurchases` to inspect suspended purchases themselves. Only `PURCHASED`
+items can be consumed. A purchase launch against a finishing or destroyed Activity
+returns `DEVELOPER_ERROR`; a successful update containing no purchases or only
+suspended subscriptions reports `ERROR`.
+
+## Billing activity crash guard
+
+Billing 9.1.0 still dereferences a missing `BUY_INTENT` in `ProxyBillingActivity`.
+The library manifest routes that SDK component through `GuardedBillingActivity`
+using a private activity alias. Valid intents and restored state go directly to
+the SDK. Missing purchase intents finish with an `ERROR` purchase-update broadcast,
+so the listener can clear its purchase state and let the user retry.
+
+This workaround depends on Billing 9.1.0's activity restoration and broadcast
+contract. Run the activity regression tests whenever upgrading Billing, and remove
+the guard when the SDK handles missing intents itself. Do not remove the alias or
+override it in the consuming app's manifest.
 
 ## Validation
 
@@ -189,3 +215,7 @@ disconnection and retry, exact offer selection, main-thread dispatch, failed
 entitlement queries, pending/completed payments, and acknowledgement. Test actual
 payment, renewal, cancellation, expiry, and restoration with a Google Play license
 tester and a signed build on a testing track before publishing a release.
+
+Robolectric tests also run the actual Billing activity code: they reproduce the
+null-intent crash, verify the alias, check one error result without a duplicate
+cancellation, and exercise valid launches and restoration.

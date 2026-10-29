@@ -327,7 +327,7 @@ class PurchaseHelper internal constructor(
                 }
                 val result = billingResult(BillingClient.BillingResponseCode.SERVICE_DISCONNECTED, "Billing service disconnected.")
                 callbacks.forEach { it(result) }
-                listener?.onBillingDisconnected()
+                if (!closed) listener?.onBillingDisconnected()
             }
         })
     }
@@ -388,7 +388,7 @@ class PurchaseHelper internal constructor(
 
             billingClient.queryProductDetailsAsync(params) { billingResult, productDetailsResult ->
                 callback(
-                    ProductQueryResult(
+                    if (closed) ProductQueryResult(closedResult(), emptyList(), emptyList()) else ProductQueryResult(
                         billingResult = billingResult,
                         products = productDetailsResult.productDetailsList,
                         unfetchedProducts = productDetailsResult.unfetchedProductList,
@@ -419,6 +419,9 @@ class PurchaseHelper internal constructor(
         if (closed) return closedResult()
         if (Looper.myLooper() != Looper.getMainLooper()) {
             return billingResult(BillingClient.BillingResponseCode.DEVELOPER_ERROR, "The ProductDetails overload must be called on the main thread.")
+        }
+        if (activity.isFinishing || activity.isDestroyed) {
+            return billingResult(BillingClient.BillingResponseCode.DEVELOPER_ERROR, "The purchase activity is no longer active.")
         }
         val tokens = productDetails.offerTokens()
         if (offerToken != null && (offerToken.isBlank() || offerToken !in tokens)) {
@@ -506,7 +509,7 @@ class PurchaseHelper internal constructor(
             }
 
             billingClient.queryPurchasesAsync(paramsBuilder.build()) { billingResult, purchases ->
-                callback(PurchasesQueryResult(billingResult, purchases))
+                callback(if (closed) PurchasesQueryResult(closedResult(), emptyList()) else PurchasesQueryResult(billingResult, purchases))
             }
         }
     }
@@ -666,6 +669,10 @@ class PurchaseHelper internal constructor(
         purchase: Purchase,
         callback: (BillingResult, purchaseToken: String) -> Unit,
     ) {
+        if (purchase.purchaseState != Purchase.PurchaseState.PURCHASED) {
+            callback(billingResult(BillingClient.BillingResponseCode.DEVELOPER_ERROR, "Only purchased items can be consumed."), purchase.purchaseToken)
+            return
+        }
         executeWhenReady({ callback(it, purchase.purchaseToken) }) {
             val params = ConsumeParams.newBuilder()
                 .setPurchaseToken(purchase.purchaseToken)
@@ -678,16 +685,24 @@ class PurchaseHelper internal constructor(
     override fun onPurchasesUpdated(billingResult: BillingResult, purchases: MutableList<Purchase>?) {
         if (closed) return
         val purchaseList = purchases.orEmpty()
-        listener?.onPurchasesUpdated(billingResult, purchaseList)
+        val result = when {
+            billingResult.responseCode != BillingClient.BillingResponseCode.OK -> billingResult
+            purchaseList.isEmpty() -> billingResult(BillingClient.BillingResponseCode.ERROR, "Google Play returned no purchases.")
+            purchaseList.all { it.isSuspended } -> billingResult(BillingClient.BillingResponseCode.ERROR, "The returned subscriptions are suspended.")
+            else -> billingResult
+        }
+        listener?.onPurchasesUpdated(result, purchaseList)
+        if (closed) return
 
-        if (billingResult.responseCode != BillingClient.BillingResponseCode.OK) {
-            listener?.onPurchaseError(billingResult)
+        if (result.responseCode != BillingClient.BillingResponseCode.OK) {
+            listener?.onPurchaseError(result)
             return
         }
 
         purchaseList.forEach { purchase ->
+            if (closed) return
             when (purchase.purchaseState) {
-                Purchase.PurchaseState.PURCHASED -> listener?.onPurchaseCompleted(purchase)
+                Purchase.PurchaseState.PURCHASED -> if (!purchase.isSuspended) listener?.onPurchaseCompleted(purchase)
                 Purchase.PurchaseState.PENDING -> listener?.onPurchasePending(purchase)
                 else -> Unit
             }
@@ -704,7 +719,9 @@ class PurchaseHelper internal constructor(
         }
 
         startConnection { billingResult ->
-            if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
+            if (closed) {
+                onConnectionFailed(closedResult())
+            } else if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
                 block()
             } else {
                 onConnectionFailed(billingResult)
@@ -731,7 +748,7 @@ class PurchaseHelper internal constructor(
     }
 
     private fun Purchase.isActive(productIds: Set<String>): Boolean =
-        purchaseState == Purchase.PurchaseState.PURCHASED &&
+        purchaseState == Purchase.PurchaseState.PURCHASED && !isSuspended &&
             (productIds.isEmpty() || products.any(productIds::contains))
 
     private fun PurchasesQueryResult.toHasPurchasedProductResult(): HasPurchasedProductResult =
