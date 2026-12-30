@@ -57,7 +57,7 @@ publishing {
         register<MavenPublication>("release") {
             groupId = providers.environmentVariable("GROUP").orElse("com.github.mzgs").get()
             artifactId = providers.environmentVariable("ARTIFACT").orElse("Android-Purchase-Helper").get()
-            version = providers.environmentVariable("VERSION").orElse("1.0.2").get()
+            version = providers.environmentVariable("VERSION").orElse("1.0.3").get()
 
             afterEvaluate {
                 from(components["release"])

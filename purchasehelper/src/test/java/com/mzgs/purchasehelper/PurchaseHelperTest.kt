@@ -348,4 +348,64 @@ class PurchaseHelperTest {
         assertEquals(BillingClient.BillingResponseCode.OK, acknowledged!!.responseCode)
         assertEquals(BillingClient.BillingResponseCode.OK, consumed!!.responseCode)
     }
+
+    @Test fun synchronousStartConnectionExceptionDrainsCallbacksAndAllowsRetry() {
+        `when`(client.isReady).thenReturn(false)
+        doThrow(SecurityException("No GMS")).doNothing().`when`(client).startConnection(any())
+        val codes = mutableListOf<Int>()
+        helper.startConnection { codes += it.responseCode }
+        assertEquals(listOf(BillingClient.BillingResponseCode.BILLING_UNAVAILABLE), codes)
+
+        helper.startConnection { codes += it.responseCode }
+        val setup = ArgumentCaptor.forClass(BillingClientStateListener::class.java)
+        verify(client, times(2)).startConnection(setup.capture())
+        setup.value.onBillingSetupFinished(ok)
+        assertEquals(listOf(BillingClient.BillingResponseCode.BILLING_UNAVAILABLE, BillingClient.BillingResponseCode.OK), codes)
+    }
+
+    @Test fun activeProductsTolerateUnsupportedSubscriptionsAndPreserveVerifiedPurchases() {
+        val lifetime = mock<Purchase>()
+        `when`(lifetime.products).thenReturn(listOf("premium_lifetime"))
+        `when`(lifetime.purchaseState).thenReturn(Purchase.PurchaseState.PURCHASED)
+        `when`(lifetime.isSuspended).thenReturn(false)
+
+        var activeResult: PurchaseHelper.ActiveProductsResult? = null
+        helper.getActiveProducts(setOf("premium_lifetime")) { activeResult = it }
+        val firstQuery = ArgumentCaptor.forClass(PurchasesResponseListener::class.java)
+        verify(client, times(1)).queryPurchasesAsync(any(), firstQuery.capture())
+        firstQuery.value.onQueryPurchasesResponse(ok, listOf(lifetime))
+        val secondQuery = ArgumentCaptor.forClass(PurchasesResponseListener::class.java)
+        verify(client, times(2)).queryPurchasesAsync(any(), secondQuery.capture())
+        secondQuery.value.onQueryPurchasesResponse(result(BillingClient.BillingResponseCode.FEATURE_NOT_SUPPORTED), emptyList())
+
+        assertEquals(BillingClient.BillingResponseCode.OK, activeResult!!.billingResult.responseCode)
+        assertEquals(listOf(lifetime), activeResult!!.purchases)
+
+        var purchasedResult: PurchaseHelper.HasPurchasedProductResult? = null
+        helper.hasPurchasedProduct("premium_lifetime") { purchasedResult = it }
+        val thirdQuery = ArgumentCaptor.forClass(PurchasesResponseListener::class.java)
+        verify(client, times(3)).queryPurchasesAsync(any(), thirdQuery.capture())
+        thirdQuery.value.onQueryPurchasesResponse(ok, listOf(lifetime))
+        val fourthQuery = ArgumentCaptor.forClass(PurchasesResponseListener::class.java)
+        verify(client, times(4)).queryPurchasesAsync(any(), fourthQuery.capture())
+        fourthQuery.value.onQueryPurchasesResponse(result(BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE), emptyList())
+
+        assertTrue(purchasedResult!!.hasPurchased)
+        assertEquals(listOf(lifetime), purchasedResult!!.purchases)
+        assertEquals(BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE, purchasedResult!!.billingResult.responseCode)
+    }
+
+    @Test fun failedActivePurchaseQueriesDropUntrustedPurchaseLists() {
+        val purchase = mock<Purchase>()
+        `when`(purchase.products).thenReturn(listOf("premium"))
+        `when`(purchase.purchaseState).thenReturn(Purchase.PurchaseState.PURCHASED)
+        `when`(purchase.isSuspended).thenReturn(false)
+        var queryResult: PurchaseHelper.PurchasesQueryResult? = null
+        helper.getActiveInAppProducts(setOf("premium")) { queryResult = it }
+        val query = ArgumentCaptor.forClass(PurchasesResponseListener::class.java)
+        verify(client).queryPurchasesAsync(any(), query.capture())
+        query.value.onQueryPurchasesResponse(result(BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE), listOf(purchase))
+        assertEquals(BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE, queryResult!!.billingResult.responseCode)
+        assertTrue(queryResult!!.purchases.isEmpty())
+    }
 }

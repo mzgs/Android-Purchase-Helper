@@ -309,27 +309,39 @@ class PurchaseHelper internal constructor(
             return
         }
 
-        billingClient.startConnection(object : BillingClientStateListener {
-            override fun onBillingSetupFinished(billingResult: BillingResult) {
-                val callbacks = synchronized(lock) {
-                    if (closed) return
-                    isConnecting = false
-                    connectionCallbacks.toList().also { connectionCallbacks.clear() }
+        try {
+            billingClient.startConnection(object : BillingClientStateListener {
+                override fun onBillingSetupFinished(billingResult: BillingResult) {
+                    val callbacks = synchronized(lock) {
+                        if (closed) return
+                        isConnecting = false
+                        connectionCallbacks.toList().also { connectionCallbacks.clear() }
+                    }
+                    callbacks.forEach { it(billingResult) }
                 }
-                callbacks.forEach { it(billingResult) }
-            }
 
-            override fun onBillingServiceDisconnected() {
-                val callbacks = synchronized(lock) {
-                    if (closed) return
-                    isConnecting = false
-                    connectionCallbacks.toList().also { connectionCallbacks.clear() }
+                override fun onBillingServiceDisconnected() {
+                    val callbacks = synchronized(lock) {
+                        if (closed) return
+                        isConnecting = false
+                        connectionCallbacks.toList().also { connectionCallbacks.clear() }
+                    }
+                    val result = billingResult(BillingClient.BillingResponseCode.SERVICE_DISCONNECTED, "Billing service disconnected.")
+                    callbacks.forEach { it(result) }
+                    if (!closed) listener?.onBillingDisconnected()
                 }
-                val result = billingResult(BillingClient.BillingResponseCode.SERVICE_DISCONNECTED, "Billing service disconnected.")
-                callbacks.forEach { it(result) }
-                if (!closed) listener?.onBillingDisconnected()
+            })
+        } catch (e: RuntimeException) {
+            val callbacks = synchronized(lock) {
+                isConnecting = false
+                connectionCallbacks.toList().also { connectionCallbacks.clear() }
             }
-        })
+            val result = billingResult(
+                BillingClient.BillingResponseCode.BILLING_UNAVAILABLE,
+                e.message ?: "Failed to start billing connection.",
+            )
+            callbacks.forEach { it(result) }
+        }
     }
 
     fun endConnection() {
@@ -597,11 +609,11 @@ class PurchaseHelper internal constructor(
             includeSubscriptions = includeSubscriptions,
             includeSuspendedSubscriptions = includeSuspendedSubscriptions,
         ) { result ->
+            // Purchases in result.purchases are already verified from an OK query.
             callback(
                 HasPurchasedProductResult(
                     billingResult = result.billingResult,
-                    hasPurchased = result.billingResult.responseCode == BillingClient.BillingResponseCode.OK &&
-                        result.purchases.isNotEmpty(),
+                    hasPurchased = result.purchases.isNotEmpty(),
                     purchases = result.purchases,
                 )
             )
@@ -739,8 +751,10 @@ class PurchaseHelper internal constructor(
             callback(
                 PurchasesQueryResult(
                     billingResult = result.billingResult,
-                    purchases = result.purchases.filter { purchase ->
-                        purchase.isActive(productIds)
+                    purchases = if (result.billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
+                        result.purchases.filter { purchase -> purchase.isActive(productIds) }
+                    } else {
+                        emptyList()
                     },
                 )
             )
@@ -764,8 +778,13 @@ class PurchaseHelper internal constructor(
         second: BillingResult?,
     ): BillingResult {
         val results = listOfNotNull(first, second)
-        return results.firstOrNull { it.responseCode != BillingClient.BillingResponseCode.OK }
-            ?: results.firstOrNull()
+        val ok = results.firstOrNull { it.responseCode == BillingClient.BillingResponseCode.OK }
+        val nonOk = results.filter { it.responseCode != BillingClient.BillingResponseCode.OK }
+        if (ok != null && nonOk.all { it.responseCode == BillingClient.BillingResponseCode.FEATURE_NOT_SUPPORTED }) {
+            return ok
+        }
+        return nonOk.firstOrNull()
+            ?: ok
             ?: billingResult(BillingClient.BillingResponseCode.OK, "No product types requested.")
     }
 
